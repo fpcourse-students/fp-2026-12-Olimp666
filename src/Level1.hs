@@ -8,10 +8,9 @@ import Control.Monad.Except
 import Control.Monad.State.Strict
 import Control.Monad.Trans.Class
 import Data.Functor.Identity
-import MetaUtils (todo, todoImpl)
+import MetaUtils (todo)
 import System.Environment (getArgs)
 import Text.Read (readMaybe)
-
 
 -- 1.1. Полный результат вычисления.
 --
@@ -25,8 +24,7 @@ checkpoint = do
   modify (+ 10)
 
 prediction :: (Either String (), Int)
-prediction = todo "prediction"
-
+prediction = (Left "stop", 2)
 
 -- 1.2. Сумма дерева с ограничением.
 --
@@ -51,15 +49,25 @@ data TooBigTreeError = TooBigTreeError
 data Tree a = Leaf | Node (Tree a) a (Tree a)
   deriving (Eq, Show)
 
-sumTree :: Monad m => Int -> Tree Integer -> m Integer
-sumTree = todo "sumTree"
+sumTree :: (MonadError TooBigTreeError m, MonadState Int m) => Int -> Tree Integer -> m Integer
+sumTree limit = go
+  where
+    go tree = do
+      modify (+ 1)
+      visits <- get
+      when (visits > limit) (throwError TooBigTreeError)
+      case tree of
+        Leaf -> pure 0
+        Node left value right -> do
+          leftSum <- go left
+          rightSum <- go right
+          pure (value + leftSum + rightSum)
 
 sumTreeDelimited :: Int -> Tree Integer -> (Either TooBigTreeError Integer, Int)
 sumTreeDelimited limit tree = run (sumTree limit tree)
   where
     run :: ExceptT TooBigTreeError (State Int) a -> (Either TooBigTreeError a, Int)
-    run = todo "запуск обхода"
-
+    run action = runState (runExceptT action) 0
 
 -- 1.3. Слой ошибок.
 --
@@ -69,8 +77,8 @@ sumTreeDelimited limit tree = run (sumTree limit tree)
 -- lift передаёт результат внутреннего действия как успешное значение.
 -- catchError вызывает обработчик только при ошибке.
 
-newtype EitherT e m a = EitherT { runEitherT :: m (Either e a) }
-  deriving stock Functor
+newtype EitherT e m a = EitherT {runEitherT :: m (Either e a)}
+  deriving stock (Functor)
 
 toT :: Either e a -> EitherT e Identity a
 toT = EitherT . Identity
@@ -78,19 +86,27 @@ toT = EitherT . Identity
 fromT :: EitherT e Identity a -> Either e a
 fromT = runIdentity . runEitherT
 
-instance Monad m => Applicative (EitherT e m) where
+instance (Monad m) => Applicative (EitherT e m) where
   pure = EitherT . pure . Right
   (<*>) = ap
 
-instance Monad m => Monad (EitherT e m) where
-  (>>=) = todo "EitherT.>>="
+instance (Monad m) => Monad (EitherT e m) where
+  EitherT action >>= k = EitherT do
+    result <- action
+    case result of
+      Left err -> pure (Left err)
+      Right value -> runEitherT (k value)
 
-todoImpl ''MonadTrans ''EitherT
+instance MonadTrans (EitherT e) where
+  lift = EitherT . fmap Right
 
-instance Monad m => MonadError e (EitherT e m) where
-  throwError = todo "throwError"
-  catchError = todo "catchError"
-
+instance (Monad m) => MonadError e (EitherT e m) where
+  throwError = EitherT . pure . Left
+  catchError (EitherT action) handler = EitherT do
+    result <- action
+    case result of
+      Left err -> runEitherT (handler err)
+      Right value -> pure (Right value)
 
 -- 1.4. Калькулятор.
 --
@@ -107,11 +123,11 @@ instance Monad m => MonadError e (EitherT e m) where
 
 mainCalc :: IO (Either String Int)
 mainCalc = runEitherT do
-  args <- todo "чтение аргументов" getArgs
+  args <- lift getArgs
   (n, divisors) <- readOperands args
-  todo "деление и обработка ошибки" n divisors
+  foldM safeDiv n divisors `catchError` (throwError . ("Eval error: " <>))
 
-readOperands :: MonadError String m => [String] -> m (Int, [Int])
+readOperands :: (MonadError String m) => [String] -> m (Int, [Int])
 readOperands = \case
   [] -> throwError "Input error: at least one number expected"
   x : xs -> (,) <$> number x <*> traverse number xs
@@ -120,7 +136,7 @@ readOperands = \case
       Just n -> pure n
       Nothing -> throwError ("Input error: " <> x <> " is invalid number")
 
-safeDiv :: MonadError String m => Int -> Int -> m Int
+safeDiv :: (MonadError String m) => Int -> Int -> m Int
 safeDiv n d = do
   when (d == 0) (throwError "Division by zero!")
   pure (n `div` d)
